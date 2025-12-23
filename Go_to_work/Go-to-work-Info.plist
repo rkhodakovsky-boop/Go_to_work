@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>GooglePlacesAPIKey</key>
+	<string>AIzaSyD1B6vEZIs-usgHOI3p8J34gQKF0d7WCLc</string>
+	<key>OpenAI_API_Key</key>
+	<string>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</string>
+	<key>UIBackgroundModes</key>
+	<array/>
+</dict>
+</plist>

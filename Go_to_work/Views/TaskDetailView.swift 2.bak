@@ -1,0 +1,500 @@
+import SwiftUI
+#if canImport(FirebaseFirestore)
+import FirebaseFirestore
+#endif
+
+struct TaskDetailView: View {
+    @ObservedObject var vm: TasksViewModel
+    var task: Task
+    @Environment(\.dismiss) private var dismiss
+
+    // Editable fields
+    @State private var address: String = ""
+    @State private var summary: String = ""
+    @State private var summaryHeight: CGFloat = 140
+    @State private var findingsText: String = ""
+    @State private var findingsHeight: CGFloat = 120
+    @State private var partsText: String = ""
+    @State private var partsHeight: CGFloat = 120
+    @State private var manHours: String? = nil
+    @State private var showingManHoursPicker = false
+    @State private var shouldCompleteAfterManHours = false
+    @State private var photos: [Task.Photo] = []
+    @State private var worker: String? = nil
+    @State private var workerUID: String? = nil
+    @State private var priority: Task.Priority = .mid
+    @State private var startDate: Date? = nil
+
+    // Originals for change detection
+    @State private var originalSummary: String = ""
+    @State private var originalFindings: String = ""
+    @State private var originalParts: String = ""
+    @State private var originalManHours: String? = nil
+    @State private var originalWorker: String? = nil    
+    // AI Summary feature
+    @FocusState private var isSummaryFocused: Bool
+    @State private var isGeneratingAISummary = false
+    @State private var summaryBeforeAI: String = ""
+    @State private var canUndoAISummary = false
+
+    @State private var originalPriority: Task.Priority = .mid
+    @State private var originalStartDate: Date? = nil
+
+    // UI state
+    @State private var isEditing: Bool = false
+    @State private var isSaving: Bool = false
+    @State private var hasUnsavedChanges: Bool = false
+    @State private var showSavedToast: Bool = false
+    @State private var showError: Bool = false
+    @State private var errorMessage: String? = nil
+
+    // Debounce for findings autosave
+    @State private var findingsSaveWorkItem: DispatchWorkItem?
+
+    private var currentIsAdmin: Bool { AuthManager.shared.currentUser?.isAdmin == true }
+
+    var body: some View {
+        Form {
+            Section(header: Text("Address")) {
+                if isEditing {
+                    TextField("Address", text: $address)
+                        .onChange(of: address) { _ in
+                            autoSaveField("address")
+                        }
+                } else {
+                    Text(address).foregroundColor(.primary)
+                }
+            }
+
+            Section(header: summaryHeaderWithAIButton) {
+                AutoGrowingTextEditor(text: $summary, calculatedHeight: $summaryHeight, minHeight: 120)
+                    .frame(height: summaryHeight)
+                    .disabled(!isEditing)
+                    .focused($isSummaryFocused)
+                    .onChange(of: summary) { _ in
+                        autoSaveField("summary")
+                    }
+            }
+
+            Section(header: Text("Findings")) {
+                AutoGrowingTextEditor(text: $findingsText, calculatedHeight: $findingsHeight, minHeight: 100)
+                    .frame(height: findingsHeight)
+                    .disabled(!isEditing)
+                    .onChange(of: findingsText) { newValue in
+                        autoSaveField("findings")
+                    }
+            }
+
+            Section(header: Text("Parts")) {
+                AutoGrowingTextEditor(text: $partsText, calculatedHeight: $partsHeight, minHeight: 100)
+                    .frame(height: partsHeight)
+                    .disabled(!isEditing)
+                    .onChange(of: partsText) { newValue in
+                        autoSaveField("parts")
+                    }
+            }
+
+            Section(header: Text("Man‑Hours")) {
+                Button(action: {
+                    shouldCompleteAfterManHours = false
+                    showingManHoursPicker = true
+                }) {
+                    HStack {
+                        Text(manHours ?? "Select man‑hours")
+                            .foregroundColor(manHours == nil ? .secondary : .primary)
+                        Spacer()
+                        if let mh = manHours { Text(mh).bold().foregroundColor(.primary) }
+                        Image(systemName: "chevron.right").foregroundColor(.secondary)
+                    }
+                }
+                .sheet(isPresented: $showingManHoursPicker) {
+                    ManHoursPicker(selection: $manHours, onDone: {
+                        if shouldCompleteAfterManHours {
+                            performTaskCompletion()
+                        }
+                    })
+                }
+                .onChange(of: manHours) { _ in
+                    autoSaveField("manHours")
+                }
+            }
+
+            if currentIsAdmin {
+                Section(header: Text("Worker")) {
+                    WorkerPickerView(selectedWorker: Binding(get: { worker }, set: { new in
+                        worker = new
+                        autoSaveField("worker")
+                    }))
+                }
+
+                Section(header: Text("Priority")) {
+                    Picker("Priority", selection: $priority) {
+                        ForEach(Task.Priority.allCases, id: \.self) { p in Text(p.rawValue.capitalized).tag(p) }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: priority) { _ in
+                        autoSaveField("priority")
+                    }
+                }
+            }
+
+            Section(header: Text("Photos")) {
+                PhotoGalleryView(
+                    photos: $photos,
+                    taskId: task.id ?? "unknown",
+                    canEdit: isEditing,
+                    onPhotosChanged: { updatedPhotos in
+                        photos = updatedPhotos
+                        
+                        // AUTO-SAVE: Immediately save photos to Firestore
+                        var updated = task
+                        updated.photos = updatedPhotos
+                        vm.updateTaskSync(updated) { error in
+                            if let error = error {
+                                print("🔴 Error auto-saving photos: \(error.localizedDescription)")
+                            } else {
+                                print("✅ Photos auto-saved successfully")
+                            }
+                        }
+                        
+                        recomputeHasChanges()
+                    }
+                )
+            }
+        }
+        .navigationTitle("Task")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                if task.status == "pending" || task.status == "open" {
+                    // Pending tasks: show "Complete Task" button
+                    Button(action: completeTask) {
+                        Text("Complete Task").bold()
+                    }
+                    .disabled(isSaving)
+                }
+                // Completed/Trash tasks: no button, auto-save enabled
+            }
+        }
+        .overlay(savedToast(), alignment: .top)
+        .alert(errorMessage ?? "", isPresented: $showError) { Button("OK", role: .cancel) {} } message: { Text(errorMessage ?? "") }
+        .onAppear(perform: initialLoad)
+    }
+
+    // MARK: - AI Summary Header
+    
+    private var summaryHeaderWithAIButton: some View {
+        HStack {
+            Text("Summary")
+            Spacer()
+            if isSummaryFocused && (task.status == "pending" || task.status == "open") {
+                if canUndoAISummary {
+                    Button(action: undoAISummary) {
+                        Label("Undo", systemImage: "arrow.uturn.left")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
+                    .buttonStyle(.plain)
+                }
+                
+                Button(action: generateAISummary) {
+                    HStack(spacing: 4) {
+                        if isGeneratingAISummary {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                        } else {
+                            Image(systemName: "sparkles")
+                        }
+                        Text("AI")
+                    }
+                    .font(.caption.bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.blue)
+                    .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                .disabled(isGeneratingAISummary || summary.isEmpty)
+            }
+        }
+    }
+
+    // MARK: - AI Functions
+    
+    private func generateAISummary() {
+        guard !summary.isEmpty else { return }
+        
+        summaryBeforeAI = summary
+        isGeneratingAISummary = true
+        
+        let prompt = """
+        You are a professional licensed plumber writing a job summary for a work order.
+        Write a short, clear, professional summary in perfect English.
+        Use real plumbing terms.
+        Current raw description from customer: "\(summary)"
+        
+        Generate ONLY the polished summary, nothing else.
+        """
+        
+        Task {
+            do {
+                let aiSummary = try await callOpenAI(prompt: prompt)
+                await MainActor.run {
+                    summary = aiSummary
+                    canUndoAISummary = true
+                    isGeneratingAISummary = false
+                    autoSaveField("summary")
+                }
+            } catch {
+                await MainActor.run {
+                    isGeneratingAISummary = false
+                    errorMessage = "Failed to generate AI summary: \(error.localizedDescription)"
+                    showError = true
+                }
+            }
+        }
+    }
+    
+    private func undoAISummary() {
+        summary = summaryBeforeAI
+        canUndoAISummary = false
+        autoSaveField("summary")
+    }
+    
+    private func callOpenAI(prompt: String) async throws -> String {
+        // OpenAI API key - replace with your actual key or load from environment
+        let apiKey = "YOUR_OPENAI_API_KEY_HERE"
+        
+        let url = URL(string: "https://api.openai.com/v1/chat/completions")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        
+        let body: [String: Any] = [
+            "model": "gpt-4o-mini",
+            "messages": [
+                ["role": "user", "content": prompt]
+            ],
+            "temperature": 0.7,
+            "max_tokens": 200
+        ]
+        
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        
+        let (data, response) = try await URLSession.shared.data(for: request)
+        
+        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
+            throw NSError(domain: "OpenAI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid response from OpenAI"])
+        }
+        
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard let choices = json?["choices"] as? [[String: Any]],
+              let firstChoice = choices.first,
+              let message = firstChoice["message"] as? [String: Any],
+              let content = message["content"] as? String else {
+            throw NSError(domain: "OpenAI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to parse OpenAI response"])
+        }
+        
+        return content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Actions
+    private func initialLoad() {
+        address = task.address
+        summary = task.summary
+        findingsText = task.findings ?? ""
+        partsText = task.parts ?? ""
+        manHours = task.manHours
+        photos = task.photos ?? []
+        worker = task.worker
+        workerUID = task.workerUID
+        priority = task.priority
+        startDate = task.startDateValue
+
+        // set originals for change detection
+        originalSummary = summary
+        originalFindings = findingsText
+        originalParts = partsText
+        originalManHours = manHours
+        originalWorker = worker
+        originalPriority = priority
+        originalStartDate = startDate
+
+        // Pending tasks and admin users start in edit mode
+        // Completed/Trash tasks also start in edit mode for auto-save
+        isEditing = (task.status == "pending" || task.status == "open" || task.status == "completed" || task.status == "deleted") || currentIsAdmin
+        hasUnsavedChanges = false
+    }
+
+    private func autoSaveField(_ fieldName: String) {
+        // Auto-save for pending AND completed tasks
+        
+        // Create updated task with current values
+        var updated = task
+        updated.address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.summary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.findings = findingsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.parts = partsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.manHours = manHours
+        updated.worker = worker
+        updated.workerUID = workerUID
+        updated.priority = priority
+        
+        // Debounce save
+        findingsSaveWorkItem?.cancel()
+        let work = DispatchWorkItem { [updated, vm] in
+            vm.updateTaskSync(updated) { err in
+                if let err = err {
+                    print("🔴 Auto-save error (\(fieldName)): \(err.localizedDescription)")
+                } else {
+                    print("✅ Auto-saved \(fieldName)")
+                }
+            }
+        }
+        findingsSaveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    private func completeTask() {
+        guard !isSaving else { return }
+        
+        // Check if man-hours is set
+        if manHours == nil || manHours?.isEmpty == true {
+            // Instead of showing alert, open Man-Hours picker with preselection
+            manHours = "1 man – 3 hours"
+            shouldCompleteAfterManHours = true
+            showingManHoursPicker = true
+            return
+        }
+        
+        performTaskCompletion()
+    }
+    
+    private func performTaskCompletion() {
+        guard !isSaving else { return }
+        isSaving = true
+        
+        var updated = task
+        updated.address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.summary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.findings = findingsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.parts = partsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.photos = photos
+        updated.worker = worker
+        updated.workerUID = workerUID
+        updated.priority = priority
+        updated.manHours = manHours
+        updated.status = "completed"
+        updated.completedDate = Timestamp(date: Date())
+        
+        vm.updateTaskSync(updated) { err in
+            DispatchQueue.main.async {
+                isSaving = false
+                shouldCompleteAfterManHours = false
+                if let err = err {
+                    errorMessage = "Failed to complete task: \(err.localizedDescription)"
+                    showError = true
+                } else {
+                    print("✅ Task completed successfully")
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private func recomputeHasChanges() {
+        // compare current values with originals
+        let summaryChanged = summary.trimmingCharacters(in: .whitespacesAndNewlines) != originalSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let findingsChanged = findingsText.trimmingCharacters(in: .whitespacesAndNewlines) != originalFindings.trimmingCharacters(in: .whitespacesAndNewlines)
+        let partsChanged = partsText.trimmingCharacters(in: .whitespacesAndNewlines) != originalParts.trimmingCharacters(in: .whitespacesAndNewlines)
+        let manHoursChanged = manHours != originalManHours
+        let workerChanged = worker != originalWorker
+        let priorityChanged = priority != originalPriority
+        let startDateChanged = (startDate != originalStartDate)
+
+        hasUnsavedChanges = summaryChanged || findingsChanged || partsChanged || manHoursChanged || workerChanged || priorityChanged || startDateChanged
+    }
+
+    private func saveButtonTapped() {
+        // Explicit save by user — show toast on success
+        persistChanges(closeOnSave: false, showToastOnSuccess: true)
+    }
+
+    private func saveAndClose() {
+        persistChanges(closeOnSave: true, showToastOnSuccess: true)
+    }
+
+    private func persistChanges(closeOnSave: Bool, showToastOnSuccess: Bool) {
+        guard !isSaving else { return }
+        isSaving = true
+
+        var updated = task
+        updated.address = address
+        updated.summary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.findings = findingsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.parts = partsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.photos = photos
+        updated.worker = worker
+        updated.workerUID = workerUID
+        updated.priority = priority
+        updated.manHours = manHours
+        updated.startDate = startDate.map { Timestamp(date: $0) }
+
+        vm.updateTaskSync(updated) { err in
+            DispatchQueue.main.async {
+                isSaving = false
+                if let err = err {
+                    errorMessage = "Failed to save: \(err.localizedDescription)"
+                    showError = true
+                } else {
+                    // update originals to reflect saved state
+                    originalSummary = updated.summary
+                    originalFindings = updated.findings ?? ""
+                    originalParts = updated.parts ?? ""
+                    originalManHours = updated.manHours
+                    originalWorker = updated.worker
+                    originalPriority = updated.priority
+                    originalStartDate = updated.startDate?.dateValue()
+
+                    hasUnsavedChanges = false
+
+                    if showToastOnSuccess {
+                        withAnimation { showSavedToast = true }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { withAnimation { showSavedToast = false } }
+                    }
+
+                    if closeOnSave { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func savedToast() -> some View {
+        Group {
+            if showSavedToast {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill").foregroundColor(.white)
+                    Text("Saved").foregroundColor(.white).bold()
+                }
+                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .background(Color.green.opacity(0.95))
+                .cornerRadius(12)
+                .shadow(radius: 6)
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+    }
+}
+
+struct TaskDetailView_Previews: PreviewProvider {
+    static var previews: some View {
+        NavigationStack {
+            TaskDetailView(vm: TasksViewModel(), task: Task(address: "503 Main St", summary: "Fix sink"))
+                .environmentObject(TasksViewModel())
+        }
+    }
+}
